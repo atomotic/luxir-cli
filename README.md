@@ -12,6 +12,26 @@ ln -s "$PWD/luxir-cli" /usr/local/bin/luxir-cli   # or any directory on your PAT
 luxir-cli info
 ```
 
+### Tab completion (zsh)
+
+With [oh-my-zsh](https://ohmyz.sh), link `_luxir-cli` into its custom completions, then clear the completion cache and restart the shell:
+
+```sh
+mkdir -p ~/.oh-my-zsh/custom/completions
+ln -s "$PWD/_luxir-cli" ~/.oh-my-zsh/custom/completions/_luxir-cli
+rm -f ~/.zcompdump*
+exec zsh
+```
+
+Without oh-my-zsh, add the repository to your `$fpath` in `~/.zshrc`, before any existing `compinit` line:
+
+```sh
+fpath=(/path/to/this/repository $fpath)
+autoload -Uz compinit && compinit
+```
+
+It covers commands and options, and asks the running server for collection and tenant names. After `@`, JSON arguments complete file names.
+
 ## Quick start
 
 ```sh

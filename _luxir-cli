@@ -1,0 +1,189 @@
+#compdef luxir-cli
+
+# zsh completion for luxir-cli. Put this file in a directory on your $fpath.
+# The options mirror the `def "main ..."` commands in luxir-cli: change both together.
+
+# Run luxir-cli and offer the JSON list of strings it prints.
+# Offers nothing when the server cannot be reached.
+_luxir-cli_names() {
+  local label=$1 line; shift
+  local -a names
+  for line in ${(f)"$(LUXIR_FORMAT=json $luxir_cmd "$@" 2>/dev/null </dev/null)"}; do
+    [[ $line =~ '^[[:space:]]*"(.*)",?[[:space:]]*$' ]] && names+=("$match[1]")
+  done
+  local expl
+  _wanted names expl $label compadd -a names
+}
+
+# Collection names, for the tenant given on the command line, if any.
+_luxir-cli_collections() {
+  local tenant=${(Q)${opt_args[--tenant]:-$opt_args[-t]}}
+  _luxir-cli_names collection collections list ${tenant:+--tenant} ${tenant:+$tenant}
+}
+
+_luxir-cli_tenants() { _luxir-cli_names tenant tenants }
+
+# JSON arguments: inline, - for stdin, or @file, which completes file names.
+_luxir-cli_json() {
+  if compset -P '@'; then _files; else _message 'JSON, @file or -'; fi
+}
+
+_luxir-cli_collections_cmd() {
+  local -a commands=(
+    'list:List collection names'
+    'create:Create a collection'
+    'delete:Delete a collection and all its data (no undo)'
+    'rename:Rename a collection; the new name must be free'
+    'swap:Exchange the names of two collections'
+    'split:Divide committed documents among new collections'
+    'stats:Show statistics of one collection'
+  )
+  _luxir-cli_dispatch collections
+}
+
+_luxir-cli_schema_cmd() {
+  local -a commands=(
+    "get:Show a collection's schema"
+    'set:Set schema definitions, keeping those not named'
+  )
+  _luxir-cli_dispatch schema
+}
+
+_luxir-cli_docs_cmd() {
+  local -a commands=(
+    'add:Add or replace documents'
+    'import:Stream an NDJSON file or stdin into a collection'
+    'export:Write matching documents as NDJSON to a file or stdout'
+    'get:Fetch documents by ID'
+    'delete:Delete documents by ID'
+    'commit:Commit pending changes'
+  )
+  _luxir-cli_dispatch docs
+}
+
+# Complete one of $commands (set by the caller), then the arguments of that command.
+_luxir-cli_dispatch() {
+  local curcontext=$curcontext state line ret=1
+  typeset -A opt_args
+  _arguments -C $help '1: :->command' '*:: :->args' && ret=0
+  case $state in
+    command) _describe -t commands 'command' commands && ret=0 ;;
+    args) _luxir-cli_args "${1:+$1 }$line[1]" && ret=0 ;;
+  esac
+  return ret
+}
+
+_luxir-cli_args() {
+  local curcontext=$curcontext state line
+  typeset -A opt_args
+  local coll=':collection:_luxir-cli_collections'
+  local -a tenant=('(-t --tenant)'{-t+,--tenant=}'[Tenant (default\: t0)]:tenant:_luxir-cli_tenants')
+  local -a fields=('(-f --fields)'{-f+,--fields=}'[Comma separated fields]:fields: ')
+  local -a commit=('(-c --commit)'{-c,--commit}'[Make the change searchable before returning]')
+
+  case $1 in
+    info|health|ready|tenants|metrics|replication) _arguments $help ;;
+    collections) _luxir-cli_collections_cmd ;;
+    schema) _luxir-cli_schema_cmd ;;
+    docs) _luxir-cli_docs_cmd ;;
+    stats)
+      _arguments $help $tenant \
+        '(-c --collections)'{-c,--collections}'[Add per-collection detail]' \
+        '--files[Add directory listings]' \
+        '(-s --segments)'{-s,--segments}'[Add per-segment records]' \
+        '--system[Add process, filesystem and cgroup stats]' \
+        '--host[Add host-wide stats]' ;;
+    'collections list') _arguments $help $tenant ;;
+    'collections create')
+      _arguments $help $tenant \
+        '(-s --schema)'{-s+,--schema=}'[Schema]:schema:_luxir-cli_json' \
+        ':new collection name: ' ;;
+    'collections delete')
+      _arguments $help $tenant \
+        '(-y --yes)'{-y,--yes}'[Do not ask for confirmation]' $coll ;;
+    'collections rename') _arguments $help $tenant $coll ':new name: ' ;;
+    'collections swap') _arguments $help $tenant $coll $coll ;;
+    'collections split')
+      _arguments $help $tenant \
+        '(-p --parts --to)'{-p+,--parts=}'[Number of parts, named <from>_0, <from>_1, ...]:number: ' \
+        '(-p --parts)--to=[Explicit names, comma separated]:names: ' \
+        '(-k --key)'{-k+,--key=}'[Route by this field instead of by segment]:field: ' \
+        $coll ;;
+    'collections stats')
+      _arguments $help $tenant \
+        '--files[Add directory listing]' \
+        '(-s --segments)'{-s,--segments}'[Add per-segment records]' \
+        '--columns[Add column zone statistics]' \
+        '--field-bytes[Add per-field storage]' \
+        $coll ;;
+    'schema get')
+      _arguments $help $tenant \
+        '(-r --resolved)'{-r,--resolved}'[Physical representations and bindings]' $coll ;;
+    'schema set')
+      _arguments $help $tenant \
+        '--replace-all[Replace the whole schema]' $coll ':schema:_luxir-cli_json' ;;
+    'docs add')
+      _arguments $help $commit \
+        '(-a --atomic)'{-a,--atomic}'[Roll back everything if one document fails]' \
+        '--return-ids[Include indexed IDs in the response]' \
+        $coll ':documents:_luxir-cli_json' ;;
+    'docs import')
+      _arguments $help \
+        '(-c --commit)'{-c,--commit}'[Commit at the end of the stream]' \
+        '(-m --field-map)'{-m+,--field-map=}'[Rename keys]:from\:to,from\:to: ' \
+        '--drop-unmapped[Drop keys not in --field-map]' \
+        $coll ':NDJSON file:_files' ;;
+    'docs export')
+      _arguments $help $fields \
+        '(-q --query)'{-q+,--query=}'[Only documents matching this query]:query: ' \
+        '(-l --limit)'{-l+,--limit=}'[Maximum documents, -1 for all]:number: ' \
+        '--force[Overwrite an existing file]' \
+        $coll ':output file:_files' ;;
+    'docs get') _arguments $help $fields $coll '*:document ID: ' ;;
+    'docs delete') _arguments $help $commit $coll '*:document ID: ' ;;
+    'docs commit')
+      _arguments $help \
+        '--max-segments=[Force a merge down to this many segments (expensive)]:number: ' \
+        '--wait-for-merges[Wait for running merges first]' $coll ;;
+    search)
+      _arguments $help $fields \
+        '--filter=[Non-scoring filter expression]:filter: ' \
+        '(-l --limit)'{-l+,--limit=}'[Maximum documents (default 10, -1 for all)]:number: ' \
+        '(-o --offset)'{-o+,--offset=}'[Rank of the first document]:number: ' \
+        '(-s --sort)'{-s+,--sort=}'[Sort clauses, separated by ;]:sort: ' \
+        '(-c --count)'{-c,--count}'[Return the exact match count as "found"]' \
+        '--scores[Add _score_ to documents]' \
+        '(-b --body)'{-b+,--body=}'[Full request]:request:_luxir-cli_json' \
+        '(-d --docs)'{-d,--docs}'[Print only the documents]' \
+        '(-e --explain)'{-e+,--explain=}'[Explain instead of only searching]:mode:(request resolved)' \
+        $coll ':query expression: ' ;;
+    api)
+      _arguments $help \
+        '(-a --admin)'{-a,--admin}'[Use the admin listener]' \
+        ':method:(GET POST PUT DELETE)' ':path: ' ':body:_luxir-cli_json' ;;
+    *) return 1 ;;
+  esac
+}
+
+_luxir-cli() {
+  # $words is rewritten while descending into subcommands, so keep the command as typed.
+  local luxir_cmd=${~${(Q)words[1]}}
+  local -a help=('(- *)'{-h,--help}'[Show help]')
+  local -a commands=(
+    'info:Show server version, commit and CPU target'
+    'health:Check process liveness'
+    'ready:Check readiness for traffic (exits 1 when not ready)'
+    'tenants:List tenants that own a collection'
+    'stats:Show node statistics, or those of one tenant'
+    'metrics:Print Prometheus metrics'
+    'replication:Show replication status'
+    'collections:Manage collections'
+    'schema:Read and write collection schemas'
+    'docs:Read and write documents'
+    'search:Search a collection'
+    'api:Send any request, for routes without a command'
+  )
+  _luxir-cli_dispatch
+}
+
+_luxir-cli "$@"
