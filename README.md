@@ -99,3 +99,7 @@ Errors go to stderr with exit code 1. That includes updates where only some docu
 | `LUXIR_FORMAT` | `json` | Set to `table` for Nushell tables |
 
 `collections`, `schema` and `stats` commands accept `--tenant`. Search and document commands always use the default tenant.
+
+## License
+
+Public domain, under the [Unlicense](LICENSE).
