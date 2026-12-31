@@ -1,0 +1,496 @@
+#!/usr/bin/env -S nu --stdin
+
+# luxir-cli: command line client for the Luxir HTTP API (nightly / main docs).
+# https://luxir.org/docs/latest/guide/http-api/
+#
+# Environment:
+#   LUXIR_URL        data listener   (default http://127.0.0.1:9400)
+#   LUXIR_ADMIN_URL  admin listener  (default http://127.0.0.1:9402)
+#   LUXIR_FORMAT     json | table    (default: json)
+
+const JSON = "application/json"
+const NDJSON = "application/x-ndjson"
+
+# ---------------------------------------------------------------- helpers
+
+def fail [msg: string]: nothing -> nothing {
+    print --stderr $"(ansi red_bold)error:(ansi reset) ($msg)"
+    exit 1
+}
+
+def base-url [admin: bool]: nothing -> string {
+    let url = if $admin {
+        $env.LUXIR_ADMIN_URL? | default "http://127.0.0.1:9402"
+    } else {
+        $env.LUXIR_URL? | default "http://127.0.0.1:9400"
+    }
+    $url | str trim --right --char "/"
+}
+
+# Drop unset flags: null, false and empty strings/lists.
+def compact-record []: record -> record {
+    transpose k v
+    | where {|r| $r.v != null and $r.v != false and $r.v != "" and $r.v != [] }
+    | reduce --fold {} {|r, acc| $acc | insert $r.k $r.v }
+}
+
+def make-url [path: string, query: record, admin: bool]: nothing -> string {
+    let q = $query | compact-record
+    let sep = if ($path | str contains "?") { "&" } else { "?" }
+    let qs = if ($q | is-empty) { "" } else { $sep + ($q | url build-query) }
+    $"(base-url $admin)($path)($qs)"
+}
+
+# Percent-encode a path component. The server matches names undecoded, so keep "_" literal.
+def encode-name []: string -> string {
+    url encode --all | str replace --all "%5F" "_"
+}
+
+def collection-path [name: string, tenant?: string]: nothing -> string {
+    let prefix = if ($tenant | is-empty) { "" } else { $"/tenants/($tenant | encode-name)" }
+    $"($prefix)/collections/($name | encode-name)"
+}
+
+def collections-path [action: string, tenant?: string]: nothing -> string {
+    let prefix = if ($tenant | is-empty) { "" } else { $"/tenants/($tenant | encode-name)" }
+    $"($prefix)/collections/($action)"
+}
+
+def error-text [err: any]: nothing -> string {
+    if ($err | describe) starts-with "record" {
+        $"($err.message? | default 'unknown error') [($err.kind? | default '?')/($err.code? | default '?')]"
+    } else {
+        $err | into string
+    }
+}
+
+# Bodies are one JSON value (compact or pretty) or several NDJSON lines.
+def parse-body []: any -> any {
+    let raw = $in
+    let text = if ($raw | describe) == "binary" { $raw | decode utf-8 } else { $raw | default "" | into string }
+    if ($text | str trim | is-empty) { return null }
+    try { $text | from json } catch {
+        try { $text | lines | where ($it | str trim) != "" | each { from json } } catch { $text }
+    }
+}
+
+# Check a full HTTP response and return its parsed body. Exits 1 on transport and HTTP errors.
+def finish [url: string, res: record]: nothing -> any {
+    if $res.status? == null {
+        fail $"cannot reach ($url): ($res.error? | default 'no response')"
+    }
+    let parsed = $res.body | parse-body
+    if $res.status >= 400 {
+        let err = if ($parsed | describe) starts-with "record" { $parsed.error? | default $parsed } else { $parsed }
+        fail $"HTTP ($res.status): (error-text $err)"
+    }
+    $parsed
+}
+
+# GET a path. Never touches $in: that would wait for the script's stdin to close.
+def fetch [path: string, --query: record = {}, --admin]: any -> any {
+    let url = make-url $path $query $admin
+    finish $url (http get --full --raw --allow-errors $url)
+}
+
+# POST a value as JSON.
+def post [path: string, data: any, --query: record = {}, --admin]: any -> any {
+    let url = make-url $path $query $admin
+    let body = $data | to json --raw
+    finish $url (http post --full --raw --allow-errors --content-type $JSON $url $body)
+}
+
+# Stream pipeline input to _update as NDJSON.
+def post-stream [collection: string, query: record]: any -> any {
+    http post --full --raw --allow-errors --content-type $NDJSON (make-url $"(collection-path $collection)/_update" $query false)
+    | finish (make-url $"(collection-path $collection)/_update" $query false) $in
+}
+
+# Print a result as JSON, or as a table with LUXIR_FORMAT=table.
+def render []: any -> nothing {
+    let value = $in
+    if $value == null { return }
+    let format = $env.LUXIR_FORMAT? | default "json"
+    if ($value | describe) == "string" {
+        print --raw $value
+    } else if $format == "table" {
+        print ($value | table --expand)
+    } else {
+        print --raw ($value | to json)
+    }
+}
+
+# Render, then exit 1 if any response line reports a failure: Luxir answers
+# HTTP 200 for updates and searches that fail in the body.
+def render-checked []: any -> nothing {
+    let value = $in
+    $value | render
+    let rows = if ($value | describe) starts-with "record" { [$value] } else { $value | default [] }
+    for r in $rows {
+        if ($r.error? != null) { fail (error-text $r.error) }
+        if ($r.status? in ["error" "partial"]) {
+            fail $"update status '($r.status)', ($r.total_errors? | default 0) document\(s\) failed"
+        }
+    }
+}
+
+# Resolve a JSON argument: inline text, @file, "-" for stdin, or piped stdin if omitted.
+def read-json [arg: any, what: string]: any -> any {
+    let input = $in
+    let text = if $arg == null or $arg == "-" {
+        if $arg == null and (is-terminal --stdin) { fail $"missing ($what): pass JSON, @file, or pipe it in" }
+        $input | into-text
+    } else if ($arg | str starts-with "@") {
+        let file = $arg | str substring 1.. | path expand
+        if not ($file | path exists) { fail $"no such file: ($file)" }
+        open --raw $file | into-text
+    } else {
+        $arg
+    }
+    if ($text | str trim | is-empty) { fail $"missing ($what): pass JSON, @file, or pipe it in" }
+    try { $text | from json --strict } catch { fail $"($what) is not valid JSON" }
+}
+
+def into-text []: any -> string {
+    let v = $in | collect
+    if ($v | describe) == "binary" { $v | decode utf-8 } else { $v | default "" | into string }
+}
+
+def split-list [sep: string]: any -> any {
+    if $in == null { null } else { $in | split row $sep | str trim | where $it != "" }
+}
+
+# Update-style routes create missing collections; refuse for commands that only make sense on existing ones.
+def require-collection [name: string]: nothing -> nothing {
+    let names = fetch "/collections" | get collections? | default []
+    if $name not-in $names { fail $"no such collection: ($name)" }
+}
+
+# ---------------------------------------------------------------- node
+
+# Command line client for a Luxir search server
+#
+# Servers come from LUXIR_URL (default http://127.0.0.1:9400) and
+# LUXIR_ADMIN_URL (default http://127.0.0.1:9402). Output is JSON;
+# LUXIR_FORMAT=table prints tables instead.
+# JSON arguments accept inline JSON, @file, or - for stdin.
+def main []: any -> nothing {
+    help main | print
+}
+
+# Show server version, commit and CPU target
+def "main info" []: any -> nothing { fetch "/" | render }
+
+# Check process liveness
+def "main health" []: any -> nothing { fetch "/health" | render }
+
+# Check readiness for traffic (exits 1 when not ready)
+def "main ready" []: any -> nothing { fetch "/ready" | render }
+
+# List tenants that own a collection
+def "main tenants" []: any -> nothing {
+    fetch "/tenants" --admin | get tenants? | default [] | render
+}
+
+# Show node statistics, or those of one tenant
+def "main stats" [
+    --tenant (-t): string  # Limit to one tenant
+    --collections (-c)     # Add per-collection detail
+    --files                # Add directory listings
+    --segments (-s)        # Add per-segment records
+    --system               # Add process, filesystem and cgroup stats
+    --host                 # Add host-wide stats
+]: any -> nothing {
+    let path = if ($tenant | is-empty) { "/_stats" } else { $"/tenants/($tenant | encode-name)/_stats" }
+    fetch $path --admin --query {
+        collections: $collections, files: $files, segments: $segments, system: $system, host: $host
+    } | render
+}
+
+# Print Prometheus metrics
+def "main metrics" []: any -> nothing { fetch "/metrics" --admin | render }
+
+# Show replication status
+def "main replication" []: any -> nothing { fetch "/_replication/status" --admin | render }
+
+# ---------------------------------------------------------------- collections
+
+# Manage collections
+def "main collections" []: any -> nothing { help main collections | print }
+
+# List collection names
+def "main collections list" [
+    --tenant (-t): string  # Tenant (default: t0)
+]: any -> nothing {
+    fetch (collections-path "_list" $tenant) --admin=($tenant | is-not-empty)
+    | get collections? | default [] | render
+}
+
+# Create a collection
+@example "with a schema" { luxir-cli collections create books --schema '{"fields":{"title":"text"}}' }
+def "main collections create" [
+    name: string
+    --schema (-s): string  # Schema: JSON, @file or -
+    --tenant (-t): string
+]: any -> nothing {
+    let input = if $schema == "-" { $in | collect } # must be the first statement
+    let body = if $schema == null { {name: $name} } else {
+        {name: $name, schema: ($input | read-json $schema "schema")}
+    }
+    post (collections-path "_create" $tenant) $body --admin | render
+}
+
+# Delete a collection and all its data (no undo)
+def "main collections delete" [
+    name: string
+    --yes (-y)             # Do not ask for confirmation
+    --tenant (-t): string
+]: any -> nothing {
+    if not $yes {
+        if not (is-terminal --stdin) { fail "refusing to delete without confirmation; pass --yes" }
+        let answer = input $"Delete collection '($name)' and all its data? Type its name to confirm: "
+        if $answer != $name { fail "aborted" }
+    }
+    post (collections-path "_delete" $tenant) ({name: $name}) --admin | render
+}
+
+# Rename a collection; the new name must be free
+def "main collections rename" [from: string, to: string, --tenant (-t): string]: any -> nothing {
+    post (collections-path "_rename" $tenant) ({from: $from, to: $to}) --admin | render
+}
+
+# Exchange the names of two collections
+def "main collections swap" [a: string, b: string, --tenant (-t): string]: any -> nothing {
+    post (collections-path "_swap" $tenant) ({a: $a, b: $b}) --admin | render
+}
+
+# Divide a collection's committed documents among new collections
+def "main collections split" [
+    from: string
+    --parts (-p): int      # Number of parts, named <from>_0, <from>_1, ...
+    --to: string           # Or explicit names, comma separated
+    --key (-k): string     # Route by this field instead of by segment
+    --tenant (-t): string
+]: any -> nothing {
+    if ($parts == null) == ($to == null) { fail "pass exactly one of --parts or --to" }
+    post (collections-path "_split" $tenant) ({from: $from, parts: $parts, to: ($to | split-list ","), key: $key} | compact-record) --admin | render
+}
+
+# Show statistics of one collection
+def "main collections stats" [
+    name: string
+    --files                # Add directory listing
+    --segments (-s)        # Add per-segment records
+    --columns              # Add column zone statistics
+    --field-bytes          # Add per-field storage
+    --tenant (-t): string
+]: any -> nothing {
+    fetch $"(collection-path $name $tenant)/_stats" --admin --query {
+        files: $files, segments: $segments, columns: $columns, field_bytes: $field_bytes
+    } | render
+}
+
+# ---------------------------------------------------------------- schema
+
+# Read and write collection schemas
+def "main schema" []: any -> nothing { help main schema | print }
+
+# Show a collection's schema
+def "main schema get" [
+    collection: string
+    --resolved (-r)        # Physical representations and bindings
+    --tenant (-t): string
+]: any -> nothing {
+    fetch $"(collection-path $collection $tenant)/_schema" --admin=($tenant | is-not-empty) --query {
+        view: (if $resolved { "resolved" })
+    } | render
+}
+
+# Set schema definitions, keeping those not named (creates the collection if missing)
+@example "add a field" { luxir-cli schema set books '{"fields":{"year":"int"}}' }
+def "main schema set" [
+    collection: string
+    schema?: string        # JSON, @file or - (default: stdin)
+    --replace-all          # Replace the whole schema
+    --tenant (-t): string
+]: any -> nothing {
+    let input = if $schema == "-" or ($schema == null and not (is-terminal --stdin)) { $in | collect } # must be the first statement
+    post $"(collection-path $collection $tenant)/_schema" ($input | read-json $schema "schema") --admin --query {
+        mode: (if $replace_all { "replace_all" })
+    } | render
+}
+
+# ---------------------------------------------------------------- documents
+
+# Read and write documents
+def "main docs" []: any -> nothing { help main docs | print }
+
+# Add or replace documents (creates the collection if missing)
+@example "one document" { luxir-cli docs add books '{"id":"b1","title_t":"Dune"}' --commit }
+def "main docs add" [
+    collection: string
+    docs?: string          # JSON object or array, @file or - (default: stdin)
+    --commit (-c)          # Make the change searchable before returning
+    --atomic (-a)          # Roll back everything if one document fails
+    --return-ids           # Include indexed IDs in the response
+]: any -> nothing {
+    let input = if $docs == "-" or ($docs == null and not (is-terminal --stdin)) { $in | collect } # must be the first statement
+    let parsed = $input | read-json $docs "documents"
+    let list = if ($parsed | describe) starts-with "record" { [$parsed] } else { $parsed }
+    post $"(collection-path $collection)/_update" ({docs: $list}
+    | merge ({all_or_none: $atomic, return_ids: $return_ids} | compact-record)) --query {commit: $commit}
+    | render-checked
+}
+
+# Stream an NDJSON file or stdin into a collection (creates it if missing)
+@example "load a file" { luxir-cli docs import books books.ndjson --commit }
+def "main docs import" [
+    collection: string
+    file?: path            # NDJSON file (default: stdin)
+    --commit (-c)          # Commit at the end of the stream
+    --field-map (-m): string  # Rename keys: from:to,from:to
+    --drop-unmapped        # Drop keys not in --field-map
+]: any -> nothing {
+    # Input must reach `http post` unread: `$in` would buffer the whole stream.
+    # Keep this a single expression too: an earlier statement would consume it.
+    if $file == null and (is-terminal --stdin) {
+        fail "pass an NDJSON file or pipe one in"
+    } else if $file == null {
+        post-stream $collection {commit: $commit, field_map: $field_map, drop_unmapped: $drop_unmapped}
+    } else {
+        if not ($file | path exists) { fail $"no such file: ($file)" }
+        open --raw $file
+        | post-stream $collection {commit: $commit, field_map: $field_map, drop_unmapped: $drop_unmapped}
+    } | render-checked
+}
+
+# Write matching documents as NDJSON to a file or stdout
+@example "copy a collection" { luxir-cli docs export books | luxir-cli docs import books2 --commit }
+def "main docs export" [
+    collection: string
+    file?: path            # Output file (default: stdout)
+    --query (-q): string   # Only documents matching this query
+    --fields (-f): string  # Comma separated fields
+    --limit (-l): int = -1 # Maximum documents, -1 for all
+    --force                # Overwrite an existing file
+]: any -> nothing {
+    if $file != null and ($file | path exists) and not $force { fail $"($file) exists; pass --force to overwrite" }
+    let url = make-url $"(collection-path $collection)/_search" {
+        format: "docs", query: $query, fields: $fields, limit: $limit
+    } false
+    # Streamed, so it bypasses `request`, which collects the body.
+    let checked = {|| metadata access {|m|
+        if $m.http_response.status >= 400 {
+            let err = $in | parse-body
+            fail $"HTTP ($m.http_response.status): (error-text ($err.error? | default $err))"
+        } else { $in }
+    } }
+    if $file == null {
+        http get --raw --allow-errors $url | do $checked | print --raw --no-newline
+    } else {
+        http get --raw --allow-errors $url | do $checked | save --raw --force=$force $file
+    }
+}
+
+# Fetch documents by ID (committed documents only; missing IDs are omitted)
+def "main docs get" [
+    collection: string
+    ...ids: string
+    --fields (-f): string  # Comma separated fields
+]: any -> nothing {
+    if ($ids | is-empty) { fail "pass at least one ID" }
+    post $"(collection-path $collection)/_mget" ({ids: $ids, fields: ($fields | split-list ",")} | compact-record) | render-checked
+}
+
+# Delete documents by ID
+def "main docs delete" [
+    collection: string
+    ...ids: string
+    --commit (-c)          # Make the change visible before returning
+]: any -> nothing {
+    if ($ids | is-empty) { fail "pass at least one ID" }
+    require-collection $collection
+    post $"(collection-path $collection)/_delete" ({ids: $ids}) --query {commit: $commit} | render-checked
+}
+
+# Commit pending changes
+def "main docs commit" [
+    collection: string
+    --max-segments: int    # Force a merge down to this many segments (expensive)
+    --wait-for-merges      # Wait for running merges first
+]: any -> nothing {
+    require-collection $collection
+    post $"(collection-path $collection)/_update" ({commit: ({max_segments: $max_segments, wait_for_merges: $wait_for_merges} | compact-record)}) | render-checked
+}
+
+# ---------------------------------------------------------------- search
+
+# Search a collection
+#
+# With --body the other flags are applied on top of it.
+@example "query with a filter" { luxir-cli search books 'title_t:dune' --filter 'year_i:>=1965' --sort 'year_i desc' }
+@example "full request" { luxir-cli search books --body '{"query":"title_t:dune","limit":5}' }
+def "main search" [
+    collection: string
+    query?: string         # Query expression (default: match all)
+    --filter: string       # Non-scoring filter expression
+    --limit (-l): int      # Maximum documents (default 10, -1 for all)
+    --offset (-o): int     # Rank of the first document
+    --fields (-f): string  # Comma separated fields
+    --sort (-s): string    # Sort clauses, separated by ;
+    --count (-c)           # Return the exact match count as `found`
+    --scores               # Add _score_ to documents
+    --body (-b): string    # Full request: JSON, @file or -
+    --docs (-d)            # Print only the documents
+    --explain (-e): string # request | resolved: explain instead of only searching
+]: any -> nothing {
+    let input = if $body == "-" { $in | collect } # must be the first statement
+    let base = if $body == null { {} } else { $input | read-json $body "search body" }
+    let req = if $filter == null { $base } else {
+        # `filter` may be one clause or a list of them.
+        let own = $base.filter? | default []
+        let own = if ($own | describe) =~ "^(list|table)" { $own } else { [$own] }
+        $base | upsert filter ($own | append $filter)
+    }
+    let res = post $"(collection-path $collection)/_search" $req --query {
+        query: $query
+        # An empty request matches nothing, so a bare `search COLL` needs one search field.
+        limit: ($limit | default (if $body == null { 10 }))
+        offset: $offset
+        fields: $fields
+        sort: ($sort | split-list ";")
+        count_limit: (if $count { -1 })
+        get_scores: $scores
+        explain: $explain
+    }
+    if $docs {
+        let batches = if ($res | describe) starts-with "record" { [$res] } else { $res }
+        for b in $batches { if $b.error? != null { fail (error-text $b.error) } }
+        $batches | each {|b| $b.docs? | default ($b.ops?.q?.docs? | default []) } | flatten | render
+    } else {
+        $res | render-checked
+    }
+}
+
+# ---------------------------------------------------------------- escape hatch
+
+# Send any request, for routes without a command
+@example "pin a snapshot" { luxir-cli api GET /collections/books/_snapshot --admin }
+def "main api" [
+    method: string         # GET, POST, PUT or DELETE
+    path: string           # Path with optional query string
+    data?: string          # JSON body, @file or -
+    --admin (-a)           # Use the admin listener
+]: any -> nothing {
+    let input = if $data == "-" { $in | collect } # must be the first statement
+    let url = make-url $path {} $admin
+    let payload = if $data == null { "" } else { $input | read-json $data "body" | to json --raw }
+    let res = match ($method | str uppercase) {
+        "GET" => (http get --full --raw --allow-errors $url)
+        "DELETE" => (http delete --full --raw --allow-errors $url)
+        "POST" => (http post --full --raw --allow-errors --content-type $JSON $url $payload)
+        "PUT" => (http put --full --raw --allow-errors --content-type $JSON $url $payload)
+        _ => { fail $"unsupported method: ($method)" }
+    }
+    finish $url $res | render
+}
