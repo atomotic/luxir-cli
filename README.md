@@ -12,7 +12,8 @@ ln -s "$PWD/luxir-cli" /usr/local/bin/luxir-cli   # or any directory on your PAT
 luxir-cli info
 ```
 
-### Tab completion (zsh)
+<details>
+<summary>Tab completion (zsh)</summary>
 
 With [oh-my-zsh](https://ohmyz.sh), link `_luxir-cli` into its custom completions, then clear the completion cache and restart the shell:
 
@@ -31,6 +32,8 @@ autoload -Uz compinit && compinit
 ```
 
 It covers commands and options, and asks the running server for collection and tenant names. After `@`, JSON arguments complete file names.
+
+</details>
 
 ## Quick start
 
